@@ -1,0 +1,48 @@
+[project]
+name = "dwms-photo-svc"
+version = "0.1.0"
+description = "DWMS Photo Attachment Service — waste-report photo storage (Objective 1, Feature 19)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115,<1.0",
+    "uvicorn[standard]>=0.34,<1.0",
+    "pydantic>=2.11,<3.0",
+    "pydantic-settings>=2.9,<3.0",
+    "python-multipart>=0.0.20,<1.0",
+    "PyJWT[crypto]>=2.10,<3.0",
+    "boto3>=1.37,<2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3,<9.0",
+    "httpx>=0.28,<1.0",
+    "PyYAML>=6.0,<7.0",
+    "ruff>=0.11,<1.0",
+    "mypy>=1.15,<2.0",
+]
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+strict = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["boto3.*", "botocore.*", "yaml.*"]
+ignore_missing_imports = true
