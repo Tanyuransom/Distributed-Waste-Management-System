@@ -1,12 +1,14 @@
-"""Unit, security, S3 adapter and OpenAPI contract tests for `photo-svc` (Feature 19)."""
+"""Unit, security, S3 adapter, Feature 18 verifier and OpenAPI contract tests for `photo-svc`."""
 
 import struct
 import time
 import zlib
+from email.message import Message
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
-from uuid import uuid4
+from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
+from uuid import UUID, uuid4
 
 import jwt
 import pytest
@@ -20,11 +22,16 @@ from app.auth import TokenVerifier, get_verifier
 from app.config import Settings, get_settings
 from app.main import create_app
 from app.storage import (
+    HttpReportVerifier,
     InMemoryObjectStore,
+    NoopReportVerifier,
+    PhotoRecord,
     PhotoRepository,
+    ReportVerifier,
     S3ObjectStore,
     get_object_store,
     get_photo_repo,
+    get_report_verifier,
 )
 
 SPEC_FILE = Path(__file__).resolve().parents[3] / "docs" / "api" / "photo-svc.yaml"
@@ -90,10 +97,13 @@ def _make_token(
 
 
 @pytest.fixture
-def env(rsa_keys: tuple[bytes, str]) -> tuple[TestClient, InMemoryObjectStore, bytes]:
+def env(
+    rsa_keys: tuple[bytes, str],
+) -> tuple[TestClient, InMemoryObjectStore, PhotoRepository, bytes]:
     priv_pem, pub_pem = rsa_keys
     store = InMemoryObjectStore()
     repo = PhotoRepository()
+    report_verifier: ReportVerifier = NoopReportVerifier()
     settings = Settings(storage_backend="memory", auth_public_key=pub_pem, photo_max_bytes=1024)
     verifier = TokenVerifier(
         issuer=settings.jwt_issuer,
@@ -104,16 +114,20 @@ def env(rsa_keys: tuple[bytes, str]) -> tuple[TestClient, InMemoryObjectStore, b
     app = create_app()
     app.dependency_overrides[get_object_store] = lambda: store
     app.dependency_overrides[get_photo_repo] = lambda: repo
+    app.dependency_overrides[get_report_verifier] = lambda: report_verifier
     app.dependency_overrides[get_settings] = lambda: settings
     app.dependency_overrides[get_verifier] = lambda: verifier
-    return TestClient(app), store, priv_pem
+    return TestClient(app), store, repo, priv_pem
 
 
-def test_healthz_reflects_storage_state(
-    env: tuple[TestClient, InMemoryObjectStore, bytes],
+def test_healthz_reflects_storage_state_and_echoes_request_id(
+    env: tuple[TestClient, InMemoryObjectStore, PhotoRepository, bytes],
 ) -> None:
-    client, store, _ = env
-    assert client.get("/healthz").status_code == 200
+    client, store, _, _ = env
+    ok = client.get("/healthz", headers={"X-Request-Id": "req-health-001"})
+    assert ok.status_code == 200
+    assert ok.headers["X-Request-Id"] == "req-health-001"
+
     store.healthy = False
     res = client.get("/healthz")
     assert res.status_code == 503
@@ -128,56 +142,71 @@ def test_healthz_reflects_storage_state(
         (TINY_WEBP, "image/webp", ".webp"),
     ],
 )
-def test_upload_photo_first_and_report_linked(
-    env: tuple[TestClient, InMemoryObjectStore, bytes],
+def test_upload_and_list_for_report_match_doc_contract(
+    env: tuple[TestClient, InMemoryObjectStore, PhotoRepository, bytes],
     payload: bytes,
     expected_mime: str,
     ext: str,
 ) -> None:
-    client, store, priv = env
+    client, store, repo, priv = env
     token = _make_token(priv)
     report_id = str(uuid4())
 
-    r1 = client.post(
-        "/photos",
+    empty_list = client.get(
+        f"/v1/api/locations/{report_id}/photos",
         headers={"Authorization": f"Bearer {token}"},
+    )
+    assert empty_list.status_code == 200
+    assert empty_list.json() == {"items": [], "total": 0}
+
+    uploaded = client.post(
+        f"/v1/api/locations/{report_id}/photos",
+        headers={"Authorization": f"Bearer {token}", "X-Request-Id": "req-upload-123"},
         files={"file": ("evidence.bin", payload, "application/octet-stream")},
     )
-    assert r1.status_code == 201
-    body1 = r1.json()
-    assert body1["report_id"] is None
-    assert body1["content_type"] == expected_mime
-    assert body1["object_key"].startswith("tenants/yaounde-1/photos/")
-    assert body1["object_key"].endswith(ext)
-    assert store.get_bytes(body1["object_key"]) == payload
+    assert uploaded.status_code == 201
+    assert uploaded.headers["Location"] == f"/v1/api/locations/{report_id}/photos"
+    assert uploaded.headers["X-Request-Id"] == "req-upload-123"
 
-    r2 = client.post(
-        "/photos",
-        headers={"Authorization": f"Bearer {token}"},
-        data={"report_id": report_id},
-        files={"file": ("pile.png", payload, expected_mime)},
-    )
-    assert r2.status_code == 201
-    assert r2.json()["report_id"] == report_id
+    body = uploaded.json()
+    assert set(body.keys()) == {"photo_id", "report_id", "mime_type", "file_size", "uploaded_at"}
+    assert "object_key" not in body
+    assert body["report_id"] == report_id
+    assert body["mime_type"] == expected_mime
+    assert body["file_size"] == len(payload)
+
+    record = repo.get(UUID(body["photo_id"]))
+    assert record is not None
+    assert record.object_key.startswith("tenants/yaounde-1/photos/")
+    assert record.object_key.endswith(ext)
+    assert store.get_bytes(record.object_key) == payload
 
     listed = client.get(
-        "/photos",
-        params={"report_id": report_id},
+        f"/v1/api/locations/{report_id}/photos",
         headers={"Authorization": f"Bearer {token}"},
     )
     assert listed.status_code == 200
     assert listed.json()["total"] == 1
-    assert listed.json()["items"][0]["id"] == r2.json()["id"]
+    assert listed.json()["items"][0]["photo_id"] == body["photo_id"]
 
 
-def test_security_rejects_spoofed_mime_oversize_and_sanitises_filenames(
-    env: tuple[TestClient, InMemoryObjectStore, bytes],
+def test_security_rejects_spoofed_mime_oversize_invalid_report_and_sanitises_filenames(
+    env: tuple[TestClient, InMemoryObjectStore, PhotoRepository, bytes],
 ) -> None:
-    client, _, priv = env
-    headers = {"Authorization": f"Bearer {_make_token(priv)}"}
+    client, _, repo, priv = env
+    headers = {"Authorization": f"Bearer {_make_token(priv)}", "X-Request-Id": "req-sec-01"}
+    report_id = str(uuid4())
+
+    bad_uuid = client.post(
+        "/v1/api/locations/not-a-uuid/photos",
+        headers=headers,
+        files={"file": ("photo.png", TINY_PNG, "image/png")},
+    )
+    assert bad_uuid.status_code == 422
+    assert bad_uuid.json()["request_id"] == "req-sec-01"
 
     spoofed = client.post(
-        "/photos",
+        f"/v1/api/locations/{report_id}/photos",
         headers=headers,
         files={"file": ("photo.png", FAKE_EXE, "image/png")},
     )
@@ -185,21 +214,21 @@ def test_security_rejects_spoofed_mime_oversize_and_sanitises_filenames(
     assert spoofed.headers["content-type"].startswith("application/problem+json")
 
     empty = client.post(
-        "/photos",
+        f"/v1/api/locations/{report_id}/photos",
         headers=headers,
         files={"file": ("empty.png", b"", "image/png")},
     )
     assert empty.status_code == 400
 
     oversize = client.post(
-        "/photos",
+        f"/v1/api/locations/{report_id}/photos",
         headers=headers,
         files={"file": ("big.png", TINY_PNG + b"0" * 2048, "image/png")},
     )
     assert oversize.status_code == 413
 
     traversal = client.post(
-        "/photos",
+        f"/v1/api/locations/{report_id}/photos",
         headers=headers,
         files={"file": ("../../etc/passwd.png.php", TINY_PNG, "image/png")},
     )
@@ -207,70 +236,127 @@ def test_security_rejects_spoofed_mime_oversize_and_sanitises_filenames(
     assert ".." not in traversal.text
     assert "etc/passwd" not in traversal.text
     assert ".php" not in traversal.text
+    stored = repo.get(UUID(traversal.json()["photo_id"]))
+    assert stored is not None
+    assert ".." not in stored.object_key
+    assert ".php" not in stored.object_key
 
 
-def test_auth_and_district_isolation(
-    env: tuple[TestClient, InMemoryObjectStore, bytes],
+def test_auth_and_district_isolation_across_upload_list_and_delete(
+    env: tuple[TestClient, InMemoryObjectStore, PhotoRepository, bytes],
 ) -> None:
-    client, store, priv = env
+    client, store, repo, priv = env
     tok_a1 = _make_token(priv, sub="citizen-a1", tenant_id="yaounde-1")
     tok_a2 = _make_token(priv, sub="citizen-a2", tenant_id="yaounde-1")
     tok_sup = _make_token(priv, sub="sup-a", role="supervisor", tenant_id="yaounde-1")
     tok_b = _make_token(priv, sub="citizen-b", tenant_id="douala-2")
     tok_admin = _make_token(priv, sub="root", role="admin", tenant_id="hq")
+    report_id = str(uuid4())
+    list_path = f"/v1/api/locations/{report_id}/photos"
 
-    assert client.get("/photos").status_code == 401
+    assert client.get(list_path).status_code == 401
     expired = _make_token(priv, exp_offset=-120)
-    assert client.get("/photos", headers={"Authorization": f"Bearer {expired}"}).status_code == 401
+    assert client.get(list_path, headers={"Authorization": f"Bearer {expired}"}).status_code == 401
     hs256 = jwt.encode({"sub": "x"}, "test-hs256-secret-at-least-32-bytes-long", algorithm="HS256")
-    assert client.get("/photos", headers={"Authorization": f"Bearer {hs256}"}).status_code == 401
+    assert client.get(list_path, headers={"Authorization": f"Bearer {hs256}"}).status_code == 401
 
     created = client.post(
-        "/photos",
+        list_path,
         headers={"Authorization": f"Bearer {tok_a1}"},
         files={"file": ("bin.png", TINY_PNG, "image/png")},
     ).json()
-    photo_id = created["id"]
+    photo_id = created["photo_id"]
+    record = repo.get(UUID(photo_id))
+    assert record is not None
 
-    # Cross-district user sees 404 on get/delete and 0 items on list
+    # Cross-district user receives 404 on upload, list, and delete for tenant A's report/photo
     assert (
-        client.get(f"/photos/{photo_id}", headers={"Authorization": f"Bearer {tok_b}"}).status_code
+        client.post(
+            list_path,
+            headers={"Authorization": f"Bearer {tok_b}"},
+            files={"file": ("bin.png", TINY_PNG, "image/png")},
+        ).status_code
         == 404
     )
+    assert client.get(list_path, headers={"Authorization": f"Bearer {tok_b}"}).status_code == 404
     assert (
         client.delete(
-            f"/photos/{photo_id}", headers={"Authorization": f"Bearer {tok_b}"}
+            f"/v1/api/photos/{photo_id}",
+            headers={"Authorization": f"Bearer {tok_b}"},
         ).status_code
         == 404
     )
-    assert client.get("/photos", headers={"Authorization": f"Bearer {tok_b}"}).json()["total"] == 0
 
     # Admin can inspect across districts
-    assert (
-        client.get(
-            f"/photos/{photo_id}", headers={"Authorization": f"Bearer {tok_admin}"}
-        ).status_code
-        == 200
-    )
+    admin_list = client.get(list_path, headers={"Authorization": f"Bearer {tok_admin}"})
+    assert admin_list.status_code == 200
+    assert admin_list.json()["total"] == 1
 
     # Different citizen in same district cannot delete (403), but district supervisor can (204)
     assert (
         client.delete(
-            f"/photos/{photo_id}", headers={"Authorization": f"Bearer {tok_a2}"}
+            f"/v1/api/photos/{photo_id}",
+            headers={"Authorization": f"Bearer {tok_a2}"},
         ).status_code
         == 403
     )
     assert (
         client.delete(
-            f"/photos/{photo_id}", headers={"Authorization": f"Bearer {tok_sup}"}
+            f"/v1/api/photos/{photo_id}",
+            headers={"Authorization": f"Bearer {tok_sup}"},
         ).status_code
         == 204
     )
-    assert store.get_bytes(created["object_key"]) is None
+    assert store.get_bytes(record.object_key) is None
     assert (
-        client.get(f"/photos/{photo_id}", headers={"Authorization": f"Bearer {tok_a1}"}).status_code
+        client.delete(
+            f"/v1/api/photos/{photo_id}",
+            headers={"Authorization": f"Bearer {tok_a1}"},
+        ).status_code
         == 404
     )
+
+
+def test_compensation_deletes_s3_object_when_metadata_persistence_fails(
+    env: tuple[TestClient, InMemoryObjectStore, PhotoRepository, bytes],
+) -> None:
+    client, store, repo, priv = env
+    token = _make_token(priv)
+    report_id = str(uuid4())
+
+    def _boom(_record: PhotoRecord) -> None:
+        raise RuntimeError("db write failure")
+
+    with patch.object(repo, "save", side_effect=_boom), pytest.raises(RuntimeError):
+        client.post(
+            f"/v1/api/locations/{report_id}/photos",
+            headers={"Authorization": f"Bearer {token}"},
+            files={"file": ("bin.png", TINY_PNG, "image/png")},
+        )
+    assert store._objects == {}
+
+
+def test_http_report_verifier_maps_404_and_timeout() -> None:
+    verifier = HttpReportVerifier("http://locations.local:8001", timeout_seconds=1.0)
+    rid = uuid4()
+
+    err_404 = HTTPError(
+        url=f"http://locations.local:8001/reports/{rid}",
+        code=404,
+        msg="Not Found",
+        hdrs=Message(),
+        fp=None,
+    )
+    with patch("app.storage.urlopen", side_effect=err_404), pytest.raises(Exception) as exc404:
+        verifier.verify_report(rid, authorization="Bearer tok", request_id="req-1")
+    assert getattr(exc404.value, "status", None) == 404
+
+    with (
+        patch("app.storage.urlopen", side_effect=TimeoutError("timed out")),
+        pytest.raises(Exception) as exc504,
+    ):
+        verifier.verify_report(rid)
+    assert getattr(exc504.value, "status", None) == 504
 
 
 def test_s3_object_store_adapter() -> None:
@@ -290,10 +376,16 @@ def test_s3_object_store_adapter() -> None:
     assert adapter.ping() is False
 
 
-def test_openapi_contract_documents_401_on_every_photo_operation() -> None:
+def test_openapi_contract_matches_doc_endpoints_and_401_rule() -> None:
     spec = yaml.safe_load(SPEC_FILE.read_text(encoding="utf-8"))
     assert str(spec.get("openapi", "")).startswith("3.1")
-    photo_paths = {p: ops for p, ops in spec.get("paths", {}).items() if "photo" in p}
+    paths = spec.get("paths", {})
+    assert set(paths.keys()) == {
+        "/healthz",
+        "/v1/api/locations/{report_id}/photos",
+        "/v1/api/photos/{photo_id}",
+    }
+    photo_paths = {p: ops for p, ops in paths.items() if "photo" in p}
     assert photo_paths
     for path, ops in photo_paths.items():
         for method, op in ops.items():

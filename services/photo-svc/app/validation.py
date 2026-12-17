@@ -1,15 +1,17 @@
 """Magic-byte image signature verification and tenant-scoped S3 object keys."""
 
 import re
+from typing import Literal
 from uuid import UUID
 
 from app.problems import ProblemError
 
+ImageMimeType = Literal["image/jpeg", "image/png", "image/webp"]
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
-def detect_image_type(data: bytes, *, max_bytes: int) -> tuple[str, str]:
-    """Validate payload size and magic-byte header; return `(content_type, extension)`."""
+def detect_image_type(data: bytes, *, max_bytes: int) -> tuple[ImageMimeType, str]:
+    """Validate payload size and magic-byte header; return `(mime_type, extension)`."""
     if len(data) == 0:
         raise ProblemError(400, "empty-file", "Empty file", "Uploaded image cannot be empty.")
     if len(data) > max_bytes:

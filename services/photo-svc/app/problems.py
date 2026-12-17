@@ -30,7 +30,20 @@ class ProblemError(Exception):
         self.extra = extra or {}
 
 
-def problem_response(err: ProblemError, instance: str) -> JSONResponse:
+def _request_id(request: Request) -> str | None:
+    state_id: Any = getattr(request.state, "request_id", None)
+    if isinstance(state_id, str) and state_id:
+        return state_id
+    raw = request.headers.get("x-request-id")
+    return raw.strip() if raw and raw.strip() else None
+
+
+def problem_response(
+    err: ProblemError,
+    instance: str,
+    *,
+    request_id: str | None = None,
+) -> JSONResponse:
     body: dict[str, Any] = {
         "type": f"https://dwms.local/problems/{err.slug}",
         "title": err.title,
@@ -39,19 +52,24 @@ def problem_response(err: ProblemError, instance: str) -> JSONResponse:
     }
     if err.detail:
         body["detail"] = err.detail
+    if request_id:
+        body["request_id"] = request_id
     body.update(err.extra)
+    headers = dict(err.headers)
+    if request_id:
+        headers.setdefault("X-Request-Id", request_id)
     return JSONResponse(
         status_code=err.status,
         content=body,
         media_type=PROBLEM_MEDIA_TYPE,
-        headers=err.headers,
+        headers=headers,
     )
 
 
 def register_problem_handlers(app: FastAPI) -> None:
     @app.exception_handler(ProblemError)
     async def _handle_problem(request: Request, exc: ProblemError) -> JSONResponse:
-        return problem_response(exc, request.url.path)
+        return problem_response(exc, request.url.path, request_id=_request_id(request))
 
     @app.exception_handler(RequestValidationError)
     async def _handle_validation(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -66,7 +84,7 @@ def register_problem_handlers(app: FastAPI) -> None:
             "One or more request parameters are invalid.",
             extra={"errors": errors},
         )
-        return problem_response(err, request.url.path)
+        return problem_response(err, request.url.path, request_id=_request_id(request))
 
     @app.exception_handler(StarletteHTTPException)
     async def _handle_http(request: Request, exc: StarletteHTTPException) -> JSONResponse:
@@ -76,4 +94,4 @@ def register_problem_handlers(app: FastAPI) -> None:
             str(exc.detail),
             headers=dict(exc.headers or {}),
         )
-        return problem_response(err, request.url.path)
+        return problem_response(err, request.url.path, request_id=_request_id(request))

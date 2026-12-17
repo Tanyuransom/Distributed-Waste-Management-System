@@ -1,10 +1,11 @@
 """FastAPI entry point and HTTP routes for `photo-svc` (Feature 19)."""
 
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, File, Form, Query, Response, UploadFile, status
+from fastapi import Depends, FastAPI, File, Header, Query, Request, Response, UploadFile, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
@@ -16,10 +17,12 @@ from app.storage import (
     PhotoRecord,
     PhotoRepository,
     PhotoStatus,
+    ReportVerifier,
     get_object_store,
     get_photo_repo,
+    get_report_verifier,
 )
-from app.validation import build_object_key, detect_image_type
+from app.validation import ImageMimeType, build_object_key, detect_image_type
 
 
 class HealthOut(BaseModel):
@@ -30,15 +33,11 @@ class HealthOut(BaseModel):
 
 class PhotoOut(BaseModel):
     model_config = ConfigDict(from_attributes=True, extra="forbid")
-    id: UUID
-    report_id: UUID | None
-    tenant_id: str
-    uploaded_by: str
-    content_type: str
-    size_bytes: int
-    object_key: str
-    status: PhotoStatus
-    created_at: datetime
+    photo_id: UUID
+    report_id: UUID
+    mime_type: ImageMimeType
+    file_size: int
+    uploaded_at: datetime
 
 
 class PhotoListOut(BaseModel):
@@ -47,22 +46,7 @@ class PhotoListOut(BaseModel):
     total: int
 
 
-def _parse_optional_uuid(raw: str | None) -> UUID | None:
-    if raw is None or not raw.strip():
-        return None
-    try:
-        return UUID(raw.strip())
-    except ValueError as exc:
-        raise ProblemError(
-            422,
-            "validation-error",
-            "Validation error",
-            "report_id must be a valid UUID.",
-            extra={"errors": [{"field": "report_id", "message": "Invalid UUID format."}]},
-        ) from exc
-
-
-def _not_found() -> ProblemError:
+def _photo_not_found() -> ProblemError:
     return ProblemError(
         404,
         "not-found",
@@ -74,9 +58,21 @@ def _not_found() -> ProblemError:
 def create_app() -> FastAPI:
     app = FastAPI(
         title="DWMS Photo Attachment Service API",
-        version="0.1.0",
+        version="0.2.0",
     )
     register_problem_handlers(app)
+
+    @app.middleware("http")
+    async def attach_request_id(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        incoming = request.headers.get("x-request-id")
+        req_id = incoming.strip() if incoming and incoming.strip() else f"req-{uuid4().hex[:16]}"
+        request.state.request_id = req_id
+        response = await call_next(request)
+        response.headers.setdefault("X-Request-Id", req_id)
+        return response
 
     @app.get("/healthz", response_model=HealthOut, tags=["health"])
     def get_health(
@@ -91,38 +87,48 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=code, content=payload.model_dump())
 
     @app.post(
-        "/photos",
+        "/v1/api/locations/{report_id}/photos",
         response_model=PhotoOut,
         status_code=status.HTTP_201_CREATED,
         tags=["photos"],
     )
     async def upload_photo(
+        report_id: UUID,
+        request: Request,
         user: CurrentUser,
         response: Response,
         file: Annotated[UploadFile, File()],
         store: Annotated[ObjectStore, Depends(get_object_store)],
         repo: Annotated[PhotoRepository, Depends(get_photo_repo)],
+        verifier: Annotated[ReportVerifier, Depends(get_report_verifier)],
         settings: Annotated[Settings, Depends(get_settings)],
-        report_id: Annotated[str | None, Form()] = None,
+        authorization: Annotated[str | None, Header()] = None,
     ) -> PhotoOut:
-        parsed_report_id = _parse_optional_uuid(report_id)
+        tenant_scope = None if user.is_admin else user.tenant_id
+        repo.ensure_report_access(report_id, tenant_id=tenant_scope)
+        verifier.verify_report(
+            report_id,
+            authorization=authorization,
+            request_id=getattr(request.state, "request_id", None),
+        )
+
         data = await file.read(settings.photo_max_bytes + 1)
-        content_type, ext = detect_image_type(data, max_bytes=settings.photo_max_bytes)
+        mime_type, ext = detect_image_type(data, max_bytes=settings.photo_max_bytes)
 
         photo_id = uuid4()
         object_key = build_object_key(user.tenant_id, photo_id, ext)
-        store.put(object_key, data, content_type)
+        store.put(object_key, data, mime_type)
 
         record = PhotoRecord(
-            id=photo_id,
-            report_id=parsed_report_id,
+            photo_id=photo_id,
+            report_id=report_id,
             tenant_id=user.tenant_id,
             uploaded_by=user.sub,
-            content_type=content_type,
-            size_bytes=len(data),
+            mime_type=mime_type,
+            file_size=len(data),
             object_key=object_key,
             status=PhotoStatus.STORED,
-            created_at=datetime.now(UTC),
+            uploaded_at=datetime.now(UTC),
         )
         try:
             repo.save(record)
@@ -130,20 +136,33 @@ def create_app() -> FastAPI:
             store.delete(object_key)
             raise
 
-        response.headers["Location"] = f"/photos/{photo_id}"
+        response.headers["Location"] = f"/v1/api/locations/{report_id}/photos"
         return PhotoOut.model_validate(record)
 
-    @app.get("/photos", response_model=PhotoListOut, tags=["photos"])
+    @app.get(
+        "/v1/api/locations/{report_id}/photos",
+        response_model=PhotoListOut,
+        tags=["photos"],
+    )
     def list_photos(
+        report_id: UUID,
+        request: Request,
         user: CurrentUser,
         repo: Annotated[PhotoRepository, Depends(get_photo_repo)],
-        report_id: Annotated[UUID | None, Query()] = None,
+        verifier: Annotated[ReportVerifier, Depends(get_report_verifier)],
         limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        authorization: Annotated[str | None, Header()] = None,
     ) -> PhotoListOut:
         tenant_scope = None if user.is_admin else user.tenant_id
-        records, total = repo.list_for_principal(
-            tenant_id=tenant_scope,
+        repo.ensure_report_access(report_id, tenant_id=tenant_scope)
+        verifier.verify_report(
+            report_id,
+            authorization=authorization,
+            request_id=getattr(request.state, "request_id", None),
+        )
+        records, total = repo.list_for_report(
             report_id=report_id,
+            tenant_id=tenant_scope,
             limit=limit,
         )
         return PhotoListOut(
@@ -151,19 +170,8 @@ def create_app() -> FastAPI:
             total=total,
         )
 
-    @app.get("/photos/{photo_id}", response_model=PhotoOut, tags=["photos"])
-    def get_photo(
-        photo_id: UUID,
-        user: CurrentUser,
-        repo: Annotated[PhotoRepository, Depends(get_photo_repo)],
-    ) -> PhotoOut:
-        record = repo.get(photo_id)
-        if record is None or (not user.is_admin and record.tenant_id != user.tenant_id):
-            raise _not_found()
-        return PhotoOut.model_validate(record)
-
     @app.delete(
-        "/photos/{photo_id}",
+        "/v1/api/photos/{photo_id}",
         status_code=status.HTTP_204_NO_CONTENT,
         tags=["photos"],
     )
@@ -175,7 +183,7 @@ def create_app() -> FastAPI:
     ) -> Response:
         record = repo.get(photo_id)
         if record is None or (not user.is_admin and record.tenant_id != user.tenant_id):
-            raise _not_found()
+            raise _photo_not_found()
         if not user.can_delete(record.uploaded_by):
             raise ProblemError(
                 403,

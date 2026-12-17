@@ -18,6 +18,9 @@ class Settings(BaseSettings):
 
     photo_max_bytes: int = 5 * 1024 * 1024  # 5 MB
 
+    locations_service_url: str | None = None
+    locations_timeout_seconds: float = 3.0
+
     jwt_issuer: str = "dwms-auth-service"
     jwt_audience: str = "dwms-microservices"
     jwt_leeway_seconds: int = 30

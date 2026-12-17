@@ -1,4 +1,4 @@
-"""S3-compatible object storage adapter and photo metadata repository."""
+"""S3-compatible object storage adapter, report verifier, and photo metadata repository."""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -6,6 +6,9 @@ from enum import StrEnum
 from functools import lru_cache
 from threading import Lock
 from typing import Any, Protocol
+from urllib.error import HTTPError, URLError
+from urllib.request import Request as UrlRequest
+from urllib.request import urlopen
 from uuid import UUID
 
 import boto3
@@ -13,6 +16,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from app.config import get_settings
 from app.problems import ProblemError
+from app.validation import ImageMimeType
 
 
 class PhotoStatus(StrEnum):
@@ -24,21 +28,118 @@ class PhotoStatus(StrEnum):
 
 @dataclass(frozen=True)
 class PhotoRecord:
-    id: UUID
-    report_id: UUID | None
+    photo_id: UUID
+    report_id: UUID
     tenant_id: str
     uploaded_by: str
-    content_type: str
-    size_bytes: int
+    mime_type: ImageMimeType
+    file_size: int
     object_key: str
     status: PhotoStatus
-    created_at: datetime
+    uploaded_at: datetime
 
 
 class ObjectStore(Protocol):
     def put(self, key: str, data: bytes, content_type: str) -> None: ...
     def delete(self, key: str) -> None: ...
     def ping(self) -> bool: ...
+
+
+class ReportVerifier(Protocol):
+    def verify_report(
+        self,
+        report_id: UUID,
+        *,
+        authorization: str | None = None,
+        request_id: str | None = None,
+    ) -> None: ...
+
+
+class NoopReportVerifier:
+    """Default verifier when `LOCATIONS_SERVICE_URL` is unset (isolated runs/unit tests)."""
+
+    def verify_report(
+        self,
+        report_id: UUID,
+        *,
+        authorization: str | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        return None
+
+
+class HttpReportVerifier:
+    """Verifies `report_id` existence and tenant visibility via Feature 18 HTTP API."""
+
+    def __init__(self, base_url: str, *, timeout_seconds: float = 3.0) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._timeout = timeout_seconds
+
+    def verify_report(
+        self,
+        report_id: UUID,
+        *,
+        authorization: str | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        url = f"{self._base_url}/reports/{report_id}"
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if authorization:
+            headers["Authorization"] = authorization
+        if request_id:
+            headers["X-Request-Id"] = request_id
+        req = UrlRequest(url, headers=headers, method="GET")
+        try:
+            with urlopen(req, timeout=self._timeout) as resp:
+                if resp.status >= 400:
+                    raise _report_not_found()
+        except HTTPError as exc:
+            if exc.code in {403, 404}:
+                raise _report_not_found() from exc
+            if exc.code == 401:
+                raise ProblemError(
+                    401,
+                    "unauthorized",
+                    "Authentication required",
+                    "Report verification rejected bearer credentials.",
+                    headers={"WWW-Authenticate": "Bearer"},
+                ) from exc
+            raise ProblemError(
+                503,
+                "report-service-unavailable",
+                "Waste Report API unavailable",
+                "Could not verify report reference with Feature 18.",
+            ) from exc
+        except TimeoutError as exc:
+            raise ProblemError(
+                504,
+                "report-service-timeout",
+                "Waste Report API timeout",
+                "Timed out while verifying report reference with Feature 18.",
+            ) from exc
+        except URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise ProblemError(
+                    504,
+                    "report-service-timeout",
+                    "Waste Report API timeout",
+                    "Timed out while verifying report reference with Feature 18.",
+                ) from exc
+            raise ProblemError(
+                503,
+                "report-service-unavailable",
+                "Waste Report API unavailable",
+                "Could not reach Feature 18 to verify report reference.",
+            ) from exc
+
+
+def _report_not_found() -> ProblemError:
+    return ProblemError(
+        404,
+        "report-not-found",
+        "Report not found",
+        "No waste report with this identifier exists in your district.",
+    )
 
 
 class S3ObjectStore:
@@ -128,15 +229,28 @@ class InMemoryObjectStore:
 
 
 class PhotoRepository:
-    """Thread-safe metadata index (extensible to persistent DB / Feature 18 linkage)."""
+    """Thread-safe metadata index enforcing tenant-scoped report linkage."""
 
     def __init__(self) -> None:
         self._records: dict[UUID, PhotoRecord] = {}
+        self._report_tenants: dict[UUID, str] = {}
         self._lock = Lock()
+
+    def ensure_report_access(self, report_id: UUID, *, tenant_id: str | None) -> None:
+        if tenant_id is None:
+            return
+        with self._lock:
+            owner = self._report_tenants.get(report_id)
+            if owner is not None and owner != tenant_id:
+                raise _report_not_found()
 
     def save(self, record: PhotoRecord) -> None:
         with self._lock:
-            self._records[record.id] = record
+            owner = self._report_tenants.get(record.report_id)
+            if owner is not None and owner != record.tenant_id:
+                raise _report_not_found()
+            self._report_tenants[record.report_id] = record.tenant_id
+            self._records[record.photo_id] = record
 
     def get(self, photo_id: UUID) -> PhotoRecord | None:
         with self._lock:
@@ -146,21 +260,24 @@ class PhotoRepository:
         with self._lock:
             self._records.pop(photo_id, None)
 
-    def list_for_principal(
+    def list_for_report(
         self,
         *,
+        report_id: UUID,
         tenant_id: str | None,
-        report_id: UUID | None,
         limit: int,
     ) -> tuple[list[PhotoRecord], int]:
         with self._lock:
+            if tenant_id is not None:
+                owner = self._report_tenants.get(report_id)
+                if owner is not None and owner != tenant_id:
+                    raise _report_not_found()
             matched = [
                 r
                 for r in self._records.values()
-                if (tenant_id is None or r.tenant_id == tenant_id)
-                and (report_id is None or r.report_id == report_id)
+                if r.report_id == report_id and (tenant_id is None or r.tenant_id == tenant_id)
             ]
-        matched.sort(key=lambda r: r.created_at, reverse=True)
+        matched.sort(key=lambda r: r.uploaded_at, reverse=True)
         return matched[:limit], len(matched)
 
 
@@ -181,3 +298,14 @@ def get_object_store() -> ObjectStore:
 @lru_cache
 def get_photo_repo() -> PhotoRepository:
     return PhotoRepository()
+
+
+@lru_cache
+def get_report_verifier() -> ReportVerifier:
+    s = get_settings()
+    if s.locations_service_url:
+        return HttpReportVerifier(
+            s.locations_service_url,
+            timeout_seconds=s.locations_timeout_seconds,
+        )
+    return NoopReportVerifier()

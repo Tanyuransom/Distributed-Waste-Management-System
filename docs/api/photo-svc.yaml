@@ -1,32 +1,35 @@
 openapi: 3.1.0
 info:
   title: DWMS Photo Attachment Service API
-  version: 0.1.0
-  summary: Upload, list, inspect and delete waste-report photo attachments (Objective 1, Feature 19).
+  version: 0.2.0
+  summary: Upload, list and delete waste-report photo attachments (Objective 1, Feature 19).
   description: |
-    Dedicated object-storage microservice (`photo-svc`) for waste-report photo evidence.
+    Dedicated object-storage microservice (`photo-svc`) for waste-report photo evidence,
+    aligned directly with the Feature 19 documentation specification (`PR #294`).
 
     **Owner:** Feature 19 / IMP (1st Implementer) — Tanyu Ransom Tuwa (`@Tanyuransom`,
     branch `feat/obj1/tanyu_ransom_tuwa/photo`).
     **Objective:** 1 — Collect waste-location information.
 
-    ### Upload workflow & Feature 18 alignment
-    - Supports **photo-first** uploads (`POST /photos` without `report_id`, returning `id` so offline-capable
-      clients can attach `photo_ids` when submitting a report to Feature 18) as well as direct `report_id`
-      association (`multipart/form-data` field `report_id`).
+    ### Report linkage & storage rules
+    - Every attachment is associated with a Feature 18 waste report via `{report_id}` (`UUID`):
+      - `POST /v1/api/locations/{report_id}/photos` uploads a photo for a report (`201 Created`).
+      - `GET /v1/api/locations/{report_id}/photos` lists photos associated with a report (`200 OK`).
+      - `DELETE /v1/api/photos/{photo_id}` deletes an attachment (`204 No Content`).
     - Only **JPEG** (`image/jpeg`), **PNG** (`image/png`) and **WebP** (`image/webp`) files up to **5 MB**
       (`5,242,880` bytes) are accepted, verified by magic-byte file signatures rather than client headers.
     - Object keys are server-generated as `tenants/{tenant_id}/photos/{photo_id}.{ext}`; client filenames
-      are never used in storage paths.
-    - Errors use **Problem Details** (RFC 9457), media type `application/problem+json`.
+      are never trusted and internal S3 object keys or credentials are never exposed in client responses.
+    - Errors use **Problem Details** (RFC 9457), media type `application/problem+json`, and echo
+      `X-Request-Id` for correlation tracing.
 
     ### Authentication & district isolation (ADR-0001)
-    - `Authorization: Bearer <access token>` is required on every `/photos` endpoint.
+    - `Authorization: Bearer <access_token>` is required on every photo endpoint.
     - Tokens are verified locally with `RS256` (`iss = dwms-auth-service`, `aud = dwms-microservices`,
       30 s clock leeway) via `AUTH_JWKS_URL` or `AUTH_PUBLIC_KEY`.
-    - Callers only access photos within their own `tenant_id` (cross-district lookups return `404`).
-      `admin` may inspect across districts. Deletion requires being the original uploader, a district
-      `supervisor`, or `admin`.
+    - Callers only access reports and photos within their own `tenant_id` (cross-district requests
+      return `404` without disclosing another tenant's data). `admin` may inspect across districts.
+      Deletion requires being the original uploader, a district `supervisor`, or `admin`.
   license:
     name: MIT
     identifier: MIT
@@ -65,14 +68,17 @@ paths:
               schema:
                 $ref: "#/components/schemas/Health"
 
-  /photos:
+  /v1/api/locations/{report_id}/photos:
+    parameters:
+      - $ref: "#/components/parameters/ReportId"
+      - $ref: "#/components/parameters/RequestIdHeader"
     post:
       tags: [photos]
-      summary: Upload a waste-report photo
+      summary: Upload a photo for a waste report
       description: |
-        Validates file size (max 5 MB) and magic-byte image signature (JPEG, PNG, WebP), stores
-        the object in S3-compatible storage under `tenants/{tenant_id}/photos/{photo_id}.{ext}`,
-        and returns the created photo metadata.
+        Validates report access, file size (max 5 MB) and magic-byte image signature
+        (JPEG, PNG, WebP), stores the object in managed S3-compatible storage, records
+        metadata linked to `report_id`, and returns the created photo metadata.
       operationId: uploadPhoto
       requestBody:
         required: true
@@ -86,16 +92,16 @@ paths:
                   type: string
                   format: binary
                   description: Image binary (JPEG, PNG or WebP, max 5,242,880 bytes).
-                report_id:
-                  type: string
-                  format: uuid
-                  description: Optional waste-report UUID when attaching to an existing report.
       responses:
         "201":
-          description: Photo stored and metadata recorded.
+          description: Photo attachment created.
           headers:
             Location:
-              description: Relative URI of the created photo resource.
+              description: Relative URI of the report's photo collection.
+              schema:
+                type: string
+            X-Request-Id:
+              description: Correlation identifier for request tracing.
               schema:
                 type: string
           content:
@@ -114,6 +120,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+        "404":
+          description: Waste report does not exist or belongs to another district.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
         "413":
           description: File exceeds the 5 MB upload limit.
           content:
@@ -127,13 +139,19 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "422":
-          description: Request parameters (such as `report_id`) failed schema validation.
+          description: "`report_id` or multipart parameters failed schema validation."
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
         "503":
-          description: Object storage or auth signing keys are temporarily unavailable.
+          description: Object storage, auth signing keys or Feature 18 service is unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "504":
+          description: Timed out while verifying report reference with Feature 18.
           content:
             application/problem+json:
               schema:
@@ -141,23 +159,16 @@ paths:
 
     get:
       tags: [photos]
-      summary: List photos within the caller's district
+      summary: List photos for a waste report
       description: |
-        Lists photo attachments visible to the caller's `tenant_id` (typically filtered by
-        `report_id`), ordered newest first.
+        Lists photo attachments associated with `report_id` within the caller's authorised
+        `tenant_id`, ordered newest first.
       operationId: listPhotos
       parameters:
-        - name: report_id
-          in: query
-          required: false
-          description: Filter attachments linked to a specific waste report UUID.
-          schema:
-            type: string
-            format: uuid
         - name: limit
           in: query
           required: false
-          description: Maximum number of records returned.
+          description: Maximum number of photo records returned.
           schema:
             type: integer
             minimum: 1
@@ -165,7 +176,12 @@ paths:
             default: 20
       responses:
         "200":
-          description: Matching photo metadata records.
+          description: Photo list for the report.
+          headers:
+            X-Request-Id:
+              description: Correlation identifier for request tracing.
+              schema:
+                type: string
           content:
             application/json:
               schema:
@@ -176,46 +192,35 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+        "404":
+          description: Waste report does not exist or belongs to another district.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
         "422":
-          description: Invalid query parameter format.
+          description: Invalid `report_id` UUID or query parameter format.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Auth signing keys or Feature 18 service is unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "504":
+          description: Timed out while verifying report reference with Feature 18.
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
 
-  /photos/{photo_id}:
+  /v1/api/photos/{photo_id}:
     parameters:
       - $ref: "#/components/parameters/PhotoId"
-    get:
-      tags: [photos]
-      summary: Get metadata for a single photo
-      operationId: getPhoto
-      responses:
-        "200":
-          description: Photo metadata record.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Photo"
-        "401":
-          description: Missing, expired or invalid bearer token.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "404":
-          description: Photo does not exist or belongs to another district.
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-        "422":
-          description: "`photo_id` is not a valid UUID."
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/Problem"
-
+      - $ref: "#/components/parameters/RequestIdHeader"
     delete:
       tags: [photos]
       summary: Delete a photo attachment
@@ -225,7 +230,12 @@ paths:
       operationId: deletePhoto
       responses:
         "204":
-          description: Photo deleted.
+          description: Photo attachment deleted.
+          headers:
+            X-Request-Id:
+              description: Correlation identifier for request tracing.
+              schema:
+                type: string
         "401":
           description: Missing, expired or invalid bearer token.
           content:
@@ -250,6 +260,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+        "503":
+          description: Object storage or auth signing keys are temporarily unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
 
 components:
   securitySchemes:
@@ -259,6 +275,15 @@ components:
       bearerFormat: JWT
 
   parameters:
+    ReportId:
+      name: report_id
+      in: path
+      required: true
+      description: UUID of the Feature 18 waste report.
+      schema:
+        type: string
+        format: uuid
+
     PhotoId:
       name: photo_id
       in: path
@@ -267,6 +292,14 @@ components:
       schema:
         type: string
         format: uuid
+
+    RequestIdHeader:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: Optional correlation ID propagated in responses and error payloads.
+      schema:
+        type: string
 
   schemas:
     Health:
@@ -281,51 +314,37 @@ components:
           type: string
           enum: [ok, unreachable]
 
-    PhotoStatus:
-      type: string
-      enum: [stored, processing, ready, rejected]
-      description: Lifecycle state (`stored` on initial upload; `processing`/`ready` used by thumbnail & EXIF pipeline).
-
     Photo:
       type: object
       additionalProperties: false
       required:
-        - id
-        - tenant_id
-        - uploaded_by
-        - content_type
-        - size_bytes
-        - object_key
-        - status
-        - created_at
+        - photo_id
+        - report_id
+        - mime_type
+        - file_size
+        - uploaded_at
       properties:
-        id:
+        photo_id:
           type: string
           format: uuid
+          example: 3fa85f64-5717-4562-b3fc-2c963f66afa6
         report_id:
-          type: [string, "null"]
+          type: string
           format: uuid
-        tenant_id:
-          type: string
-          example: yaounde-1
-        uploaded_by:
-          type: string
-          example: usr-citizen-01
-        content_type:
+          example: 6c84fb90-12c4-11e1-840d-7b25c5ee775a
+        mime_type:
           type: string
           enum: [image/jpeg, image/png, image/webp]
-        size_bytes:
+          example: image/jpeg
+        file_size:
           type: integer
           minimum: 1
           maximum: 5242880
-        object_key:
-          type: string
-          example: tenants/yaounde-1/photos/3fa85f64-5717-4562-b3fc-2c963f66afa6.jpg
-        status:
-          $ref: "#/components/schemas/PhotoStatus"
-        created_at:
+          example: 245760
+        uploaded_at:
           type: string
           format: date-time
+          example: "2026-12-14T10:30:00Z"
 
     PhotoList:
       type: object
@@ -339,6 +358,7 @@ components:
         total:
           type: integer
           minimum: 0
+          example: 1
 
     Problem:
       type: object
@@ -359,4 +379,7 @@ components:
           example: Only JPEG, PNG and WebP images are accepted.
         instance:
           type: string
-          example: /photos
+          example: /v1/api/locations/6c84fb90-12c4-11e1-840d-7b25c5ee775a/photos
+        request_id:
+          type: string
+          example: req-01jev8m9q3exampl
