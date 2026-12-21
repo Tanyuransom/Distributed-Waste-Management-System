@@ -90,7 +90,7 @@ class TokenVerifier:
                 options={"require": ["exp", "iat", "iss", "aud", "sub"]},
             )
         except jwt.ExpiredSignatureError:
-            raise _unauthorized("Token expired.") from None
+            raise _unauthorized("Invalid or expired authentication token.") from None
         except jwt.PyJWKClientConnectionError:
             raise ProblemError(
                 503,
@@ -99,22 +99,22 @@ class TokenVerifier:
                 "Signing keys could not be fetched; retry shortly.",
                 headers={"Retry-After": "5"},
             ) from None
-        except (jwt.PyJWKClientError, jwt.InvalidTokenError) as exc:
-            raise _unauthorized(f"Invalid token: {exc}") from None
+        except (jwt.PyJWKClientError, jwt.InvalidTokenError):
+            raise _unauthorized("Invalid or expired authentication token.") from None
 
         raw_role = claims.get("role")
         if not isinstance(raw_role, str):
-            raise _unauthorized("Invalid token: unknown role.")
+            raise _unauthorized("Invalid or expired authentication token.")
         try:
             role = Role(raw_role)
         except ValueError:
-            raise _unauthorized("Invalid token: unknown role.") from None
+            raise _unauthorized("Invalid or expired authentication token.") from None
 
         sub, tenant_id = claims.get("sub"), claims.get("tenant_id")
         if not isinstance(sub, str) or not sub.strip():
-            raise _unauthorized("Invalid token: missing sub.")
+            raise _unauthorized("Invalid or expired authentication token.")
         if not isinstance(tenant_id, str) or not tenant_id.strip():
-            raise _unauthorized("Invalid token: missing tenant_id.")
+            raise _unauthorized("Invalid or expired authentication token.")
         return Principal(sub=sub, role=role, tenant_id=tenant_id)
 
 

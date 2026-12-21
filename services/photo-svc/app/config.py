@@ -17,8 +17,11 @@ class Settings(BaseSettings):
     s3_secret_access_key: str | None = None
 
     photo_max_bytes: int = 5 * 1024 * 1024  # 5 MB
+    max_photos_per_report: int = 10
 
+    report_verification: Literal["auto", "required", "off"] = "auto"
     locations_service_url: str | None = None
+    locations_report_path: str = "/reports/{report_id}"
     locations_timeout_seconds: float = 3.0
 
     jwt_issuer: str = "dwms-auth-service"

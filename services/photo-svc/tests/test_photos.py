@@ -22,10 +22,10 @@ from app.auth import TokenVerifier, get_verifier
 from app.config import Settings, get_settings
 from app.main import create_app
 from app.storage import (
+    FailClosedReportVerifier,
     HttpReportVerifier,
     InMemoryObjectStore,
     NoopReportVerifier,
-    PhotoRecord,
     PhotoRepository,
     ReportVerifier,
     S3ObjectStore,
@@ -53,9 +53,28 @@ def _tiny_png() -> bytes:
     )
 
 
+def _tiny_jpeg() -> bytes:
+    app0 = b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    dqt = b"\xff\xdb\x00\x43\x00" + (b"\x08" * 64)
+    sof0 = b"\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+    dht_dc = b"\xff\xc4\x00\x14\x00\x01" + (b"\x00" * 15) + b"\x00"
+    dht_ac = b"\xff\xc4\x00\x14\x10\x01" + (b"\x00" * 15) + b"\x00"
+    sos = b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x3f"
+    return b"\xff\xd8" + app0 + dqt + sof0 + dht_dc + dht_ac + sos + b"\xff\xd9"
+
+
+def _tiny_webp() -> bytes:
+    vp8 = (
+        b"\x30\x01\x00\x9d\x01\x2a\x01\x00\x01\x00\x00\x34\x25\x9f\x00\x03\x70\x00\xfe\xfb\x94\x00"
+    )
+    riff_len = struct.pack("<I", 12 + len(vp8))
+    chunk_len = struct.pack("<I", len(vp8))
+    return b"RIFF" + riff_len + b"WEBP" + b"VP8 " + chunk_len + vp8
+
+
 TINY_PNG = _tiny_png()
-TINY_JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
-TINY_WEBP = b"RIFF\x14\x00\x00\x00WEBPVP8 \x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+TINY_JPEG = _tiny_jpeg()
+TINY_WEBP = _tiny_webp()
 FAKE_EXE = b"MZ\x90\x00" + b"\x00" * 64
 
 
@@ -213,6 +232,19 @@ def test_security_rejects_spoofed_mime_oversize_invalid_report_and_sanitises_fil
     assert spoofed.status_code == 415
     assert spoofed.headers["content-type"].startswith("application/problem+json")
 
+    for poly_name, poly_bytes, poly_mime in [
+        ("x.jpg", b"\xff\xd8\xff\xe0" + b"<html><script>alert(1)</script></html>", "image/jpeg"),
+        ("c.jpg", b"\xff\xd8\xff\xfe\x00\x12<html>bad</html>\xff\xd9", "image/jpeg"),
+        ("x.png", b"\x89PNG\r\n\x1a\n<html><script>alert(1)</script></html>", "image/png"),
+        ("x.webp", b"RIFF\x24\x00\x00\x00WEBP<html><script>alert(1)</script>", "image/webp"),
+    ]:
+        poly = client.post(
+            f"/v1/api/locations/{report_id}/photos",
+            headers=headers,
+            files={"file": (poly_name, poly_bytes, poly_mime)},
+        )
+        assert poly.status_code == 415, f"polyglot {poly_name} was not rejected"
+
     empty = client.post(
         f"/v1/api/locations/{report_id}/photos",
         headers=headers,
@@ -324,10 +356,10 @@ def test_compensation_deletes_s3_object_when_metadata_persistence_fails(
     token = _make_token(priv)
     report_id = str(uuid4())
 
-    def _boom(_record: PhotoRecord) -> None:
-        raise RuntimeError("db write failure")
-
-    with patch.object(repo, "save", side_effect=_boom), pytest.raises(RuntimeError):
+    with (
+        patch.object(repo, "save", side_effect=RuntimeError("db write failure")),
+        pytest.raises(RuntimeError),
+    ):
         client.post(
             f"/v1/api/locations/{report_id}/photos",
             headers={"Authorization": f"Bearer {token}"},
@@ -379,6 +411,7 @@ def test_s3_object_store_adapter() -> None:
 def test_openapi_contract_matches_doc_endpoints_and_401_rule() -> None:
     spec = yaml.safe_load(SPEC_FILE.read_text(encoding="utf-8"))
     assert str(spec.get("openapi", "")).startswith("3.1")
+    assert "request_id" in spec["components"]["schemas"]["Problem"]["required"]
     paths = spec.get("paths", {})
     assert set(paths.keys()) == {
         "/healthz",
@@ -392,3 +425,85 @@ def test_openapi_contract_matches_doc_endpoints_and_401_rule() -> None:
             if method in HTTP_METHODS:
                 codes = {str(c) for c in op.get("responses", {})}
                 assert "401" in codes, f"{method.upper()} {path} missing 401"
+
+
+def test_fail_closed_verifier_request_id_bounds_opaque_401_and_photo_cap(
+    rsa_keys: tuple[bytes, str],
+) -> None:
+    priv_pem, pub_pem = rsa_keys
+
+    # 1. Fail-closed outside memory tests when LOCATIONS_SERVICE_URL is unset
+    get_settings.cache_clear()
+    get_report_verifier.cache_clear()
+    with patch(
+        "app.storage.get_settings",
+        return_value=Settings(storage_backend="s3", locations_service_url=None),
+    ):
+        get_report_verifier.cache_clear()
+        verifier = get_report_verifier()
+        assert isinstance(verifier, FailClosedReportVerifier)
+        with pytest.raises(Exception) as closed_exc:
+            verifier.verify_report(uuid4())
+        assert getattr(closed_exc.value, "status", None) == 503
+
+    with patch(
+        "app.storage.get_settings",
+        return_value=Settings(
+            storage_backend="s3",
+            locations_service_url=None,
+            report_verification="off",
+        ),
+    ):
+        get_report_verifier.cache_clear()
+        assert isinstance(get_report_verifier(), NoopReportVerifier)
+    get_report_verifier.cache_clear()
+
+    # 2. Request-ID sanitisation, fixed 401 message, and per-report photo limit (409)
+    store = InMemoryObjectStore()
+    repo = PhotoRepository()
+    settings = Settings(
+        storage_backend="memory",
+        auth_public_key=pub_pem,
+        photo_max_bytes=1024,
+        max_photos_per_report=2,
+    )
+    tok_verifier = TokenVerifier(
+        issuer=settings.jwt_issuer,
+        audience=settings.jwt_audience,
+        leeway_seconds=settings.jwt_leeway_seconds,
+        public_key_pem=pub_pem,
+    )
+    app = create_app()
+    app.dependency_overrides[get_object_store] = lambda: store
+    app.dependency_overrides[get_photo_repo] = lambda: repo
+    app.dependency_overrides[get_report_verifier] = lambda: NoopReportVerifier()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_verifier] = lambda: tok_verifier
+    client = TestClient(app)
+
+    report_id = str(uuid4())
+    unsafe_req_id = "bad<script>" + ("x" * 200)
+    unauth = client.get(
+        f"/v1/api/locations/{report_id}/photos",
+        headers={"Authorization": "Bearer garbage.jwt.value", "X-Request-Id": unsafe_req_id},
+    )
+    assert unauth.status_code == 401
+    assert unauth.json()["detail"] == "Invalid or expired authentication token."
+    assert unauth.json()["request_id"].startswith("req-")
+    assert "<script>" not in unauth.headers["X-Request-Id"]
+
+    tok = _make_token(priv_pem)
+    for _ in range(2):
+        ok = client.post(
+            f"/v1/api/locations/{report_id}/photos",
+            headers={"Authorization": f"Bearer {tok}"},
+            files={"file": ("p.png", TINY_PNG, "image/png")},
+        )
+        assert ok.status_code == 201
+    capped = client.post(
+        f"/v1/api/locations/{report_id}/photos",
+        headers={"Authorization": f"Bearer {tok}"},
+        files={"file": ("p3.png", TINY_PNG, "image/png")},
+    )
+    assert capped.status_code == 409
+    assert capped.json()["type"].endswith("/photo-limit-exceeded")

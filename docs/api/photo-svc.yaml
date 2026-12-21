@@ -17,7 +17,10 @@ info:
       - `GET /v1/api/locations/{report_id}/photos` lists photos associated with a report (`200 OK`).
       - `DELETE /v1/api/photos/{photo_id}` deletes an attachment (`204 No Content`).
     - Only **JPEG** (`image/jpeg`), **PNG** (`image/png`) and **WebP** (`image/webp`) files up to **5 MB**
-      (`5,242,880` bytes) are accepted, verified by magic-byte file signatures rather than client headers.
+      (`5,242,880` bytes) and up to `MAX_PHOTOS_PER_REPORT` (default `10`) attachments per report are accepted,
+      verified by binary magic-byte signatures and image header/container structure rather than client headers.
+    - Outside isolated memory tests (`STORAGE_BACKEND=s3`), report verification fails closed (`503`) unless
+      `LOCATIONS_SERVICE_URL` is configured (or `REPORT_VERIFICATION=off` is explicitly set for isolated runs).
     - Object keys are server-generated as `tenants/{tenant_id}/photos/{photo_id}.{ext}`; client filenames
       are never trusted and internal S3 object keys or credentials are never exposed in client responses.
     - Errors use **Problem Details** (RFC 9457), media type `application/problem+json`, and echo
@@ -122,6 +125,12 @@ paths:
                 $ref: "#/components/schemas/Problem"
         "404":
           description: Waste report does not exist or belongs to another district.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Report has reached the maximum number of photo attachments.
           content:
             application/problem+json:
               schema:
@@ -297,9 +306,11 @@ components:
       name: X-Request-Id
       in: header
       required: false
-      description: Optional correlation ID propagated in responses and error payloads.
+      description: Optional correlation ID (1-128 safe ASCII tokens) propagated in responses and error payloads.
       schema:
         type: string
+        maxLength: 128
+        pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
 
   schemas:
     Health:
@@ -362,7 +373,7 @@ components:
 
     Problem:
       type: object
-      required: [type, title, status]
+      required: [type, title, status, request_id]
       properties:
         type:
           type: string
@@ -376,10 +387,12 @@ components:
           example: 415
         detail:
           type: string
-          example: Only JPEG, PNG and WebP images are accepted.
+          example: Only valid JPEG, PNG and WebP images are accepted.
         instance:
           type: string
           example: /v1/api/locations/6c84fb90-12c4-11e1-840d-7b25c5ee775a/photos
         request_id:
           type: string
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
           example: req-01jev8m9q3exampl

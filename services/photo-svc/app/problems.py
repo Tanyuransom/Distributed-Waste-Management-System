@@ -1,6 +1,8 @@
 """RFC 9457 Problem Details (`application/problem+json`) error handling."""
 
+import re
 from typing import Any
+from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -8,6 +10,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 PROBLEM_MEDIA_TYPE = "application/problem+json"
+_SAFE_REQ_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 
 class ProblemError(Exception):
@@ -30,12 +33,14 @@ class ProblemError(Exception):
         self.extra = extra or {}
 
 
-def _request_id(request: Request) -> str | None:
+def _request_id(request: Request) -> str:
     state_id: Any = getattr(request.state, "request_id", None)
-    if isinstance(state_id, str) and state_id:
+    if isinstance(state_id, str) and _SAFE_REQ_ID.match(state_id):
         return state_id
     raw = request.headers.get("x-request-id")
-    return raw.strip() if raw and raw.strip() else None
+    if raw is not None and _SAFE_REQ_ID.match(raw.strip()):
+        return raw.strip()
+    return f"req-{uuid4().hex[:16]}"
 
 
 def problem_response(
@@ -44,20 +49,21 @@ def problem_response(
     *,
     request_id: str | None = None,
 ) -> JSONResponse:
+    req_id = (
+        request_id if request_id and _SAFE_REQ_ID.match(request_id) else f"req-{uuid4().hex[:16]}"
+    )
     body: dict[str, Any] = {
         "type": f"https://dwms.local/problems/{err.slug}",
         "title": err.title,
         "status": err.status,
         "instance": instance,
+        "request_id": req_id,
     }
     if err.detail:
         body["detail"] = err.detail
-    if request_id:
-        body["request_id"] = request_id
     body.update(err.extra)
     headers = dict(err.headers)
-    if request_id:
-        headers.setdefault("X-Request-Id", request_id)
+    headers.setdefault("X-Request-Id", req_id)
     return JSONResponse(
         status_code=err.status,
         content=body,

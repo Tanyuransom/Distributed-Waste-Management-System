@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 from fastapi import Depends, FastAPI, File, Header, Query, Request, Response, UploadFile, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
+from starlette.concurrency import run_in_threadpool
 
 from app.auth import CurrentUser
 from app.config import Settings, get_settings
@@ -22,7 +23,7 @@ from app.storage import (
     get_photo_repo,
     get_report_verifier,
 )
-from app.validation import ImageMimeType, build_object_key, detect_image_type
+from app.validation import ImageMimeType, build_object_key, detect_image_type, sanitize_request_id
 
 
 class HealthOut(BaseModel):
@@ -67,8 +68,7 @@ def create_app() -> FastAPI:
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        incoming = request.headers.get("x-request-id")
-        req_id = incoming.strip() if incoming and incoming.strip() else f"req-{uuid4().hex[:16]}"
+        req_id = sanitize_request_id(request.headers.get("x-request-id"))
         request.state.request_id = req_id
         response = await call_next(request)
         response.headers.setdefault("X-Request-Id", req_id)
@@ -106,7 +106,8 @@ def create_app() -> FastAPI:
     ) -> PhotoOut:
         tenant_scope = None if user.is_admin else user.tenant_id
         repo.ensure_report_access(report_id, tenant_id=tenant_scope)
-        verifier.verify_report(
+        await run_in_threadpool(
+            verifier.verify_report,
             report_id,
             authorization=authorization,
             request_id=getattr(request.state, "request_id", None),
@@ -117,7 +118,7 @@ def create_app() -> FastAPI:
 
         photo_id = uuid4()
         object_key = build_object_key(user.tenant_id, photo_id, ext)
-        store.put(object_key, data, mime_type)
+        await run_in_threadpool(store.put, object_key, data, mime_type)
 
         record = PhotoRecord(
             photo_id=photo_id,
@@ -131,9 +132,9 @@ def create_app() -> FastAPI:
             uploaded_at=datetime.now(UTC),
         )
         try:
-            repo.save(record)
+            repo.save(record, max_per_report=settings.max_photos_per_report)
         except Exception:
-            store.delete(object_key)
+            await run_in_threadpool(store.delete, object_key)
             raise
 
         response.headers["Location"] = f"/v1/api/locations/{report_id}/photos"

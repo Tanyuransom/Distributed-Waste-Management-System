@@ -56,7 +56,7 @@ class ReportVerifier(Protocol):
 
 
 class NoopReportVerifier:
-    """Default verifier when `LOCATIONS_SERVICE_URL` is unset (isolated runs/unit tests)."""
+    """Explicit no-op verifier used only in isolated unit/contract test runs."""
 
     def verify_report(
         self,
@@ -68,12 +68,9 @@ class NoopReportVerifier:
         return None
 
 
-class HttpReportVerifier:
-    """Verifies `report_id` existence and tenant visibility via Feature 18 HTTP API."""
-
-    def __init__(self, base_url: str, *, timeout_seconds: float = 3.0) -> None:
-        self._base_url = base_url.rstrip("/")
-        self._timeout = timeout_seconds
+class FailClosedReportVerifier:
+    """Fails closed when Feature 18 verification is required (e.g. `STORAGE_BACKEND=s3`)
+    but `LOCATIONS_SERVICE_URL` has not been configured."""
 
     def verify_report(
         self,
@@ -82,7 +79,37 @@ class HttpReportVerifier:
         authorization: str | None = None,
         request_id: str | None = None,
     ) -> None:
-        url = f"{self._base_url}/reports/{report_id}"
+        raise ProblemError(
+            503,
+            "report-verification-not-configured",
+            "Report verification is not configured",
+            "Set LOCATIONS_SERVICE_URL (or REPORT_VERIFICATION=off for isolated local tests).",
+        )
+
+
+class HttpReportVerifier:
+    """Verifies `report_id` existence and tenant visibility via Feature 18 HTTP API."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout_seconds: float = 3.0,
+        report_path: str = "/reports/{report_id}",
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._timeout = timeout_seconds
+        self._report_path = "/" + report_path.lstrip("/")
+
+    def verify_report(
+        self,
+        report_id: UUID,
+        *,
+        authorization: str | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        path = self._report_path.format(report_id=report_id)
+        url = f"{self._base_url}{path}"
         headers: dict[str, str] = {"Accept": "application/json"}
         if authorization:
             headers["Authorization"] = authorization
@@ -244,11 +271,22 @@ class PhotoRepository:
             if owner is not None and owner != tenant_id:
                 raise _report_not_found()
 
-    def save(self, record: PhotoRecord) -> None:
+    def save(self, record: PhotoRecord, *, max_per_report: int | None = None) -> None:
         with self._lock:
             owner = self._report_tenants.get(record.report_id)
             if owner is not None and owner != record.tenant_id:
                 raise _report_not_found()
+            if max_per_report is not None:
+                current_count = sum(
+                    1 for r in self._records.values() if r.report_id == record.report_id
+                )
+                if current_count >= max_per_report:
+                    raise ProblemError(
+                        409,
+                        "photo-limit-exceeded",
+                        "Photo limit exceeded",
+                        f"A report may have at most {max_per_report} photo attachments.",
+                    )
             self._report_tenants[record.report_id] = record.tenant_id
             self._records[record.photo_id] = record
 
@@ -303,9 +341,14 @@ def get_photo_repo() -> PhotoRepository:
 @lru_cache
 def get_report_verifier() -> ReportVerifier:
     s = get_settings()
+    if s.report_verification == "off":
+        return NoopReportVerifier()
     if s.locations_service_url:
         return HttpReportVerifier(
             s.locations_service_url,
             timeout_seconds=s.locations_timeout_seconds,
+            report_path=s.locations_report_path,
         )
+    if s.report_verification == "required" or s.storage_backend == "s3":
+        return FailClosedReportVerifier()
     return NoopReportVerifier()

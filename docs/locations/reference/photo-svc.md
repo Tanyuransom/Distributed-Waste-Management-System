@@ -2,6 +2,8 @@
 
 **Service:** `services/photo-svc/` · **Owner (1st IMP):** Tanyu Ransom Tuwa (`@Tanyuransom`) · **Status:** draft
 
+> **In plain English:** When a resident or municipal field worker reports an uncollected pile of trash, a clear photo helps city dispatchers verify how severe the dump is and send the right collection truck without wasting a trip. `photo-svc` is the dedicated photo vault for those waste reports — it checks that every uploaded file is a genuine image (not a disguised script or virus), stores photos outside the main map database so city maps stay fast, and ensures each municipality can only view or manage photos belonging to its own district.
+
 ## Purpose
 
 `photo-svc` stores and manages photographic evidence attached to waste-location reports under Objective 1, matching the Feature 19 design and guide specification (`PR #294`). Citizens and field agents upload waste photos for a specific report (`report_id`) to managed S3-compatible object storage without bloating PostgreSQL, while authorised callers list or delete attachments scoped strictly to their municipality (`tenant_id`).
@@ -34,10 +36,10 @@ flowchart LR
 
 ### Contract notes
 
-- **Report-linked operations:** Every upload and list call binds attachments to `{report_id}` (`UUID`). Cross-service database access is never used; report checks go through `ReportVerifier` over HTTP when `LOCATIONS_SERVICE_URL` is configured, plus tenant-ownership checks inside `PhotoRepository`.
+- **Report-linked operations (fail-closed in production):** Every upload and list call binds attachments to `{report_id}` (`UUID`). Cross-service database access is never used; report checks go through `ReportVerifier` over HTTP when `LOCATIONS_SERVICE_URL` is configured. When `STORAGE_BACKEND=s3` (the production default) and `LOCATIONS_SERVICE_URL` is unset, `photo-svc` fails closed with `503 report-verification-not-configured` unless `REPORT_VERIFICATION=off` is explicitly set for isolated testing.
 - **Response privacy:** Public responses return `{ photo_id, report_id, mime_type, file_size, uploaded_at }` (and `{ items, total }` on list) without exposing internal S3 `object_key`s or storage credentials.
-- **Magic-byte validation:** The service inspects file signatures (`\xff\xd8\xff` for JPEG, `\x89PNG\r\n\x1a\n` for PNG, `RIFF....WEBP` for WebP) up to 5 MB (`5,242,880` bytes), ignoring spoofed `Content-Type` headers or unsafe client filenames.
-- **District isolation & tracing:** Cross-district lookups or uploads return `404` rather than `403` so another tenant's data is never disclosed. Every response echoes `X-Request-Id`.
+- **Binary signature & image structure validation:** Beyond checking magic bytes (`\xff\xd8\xff`, `\x89PNG\r\n\x1a\n`, `RIFF....WEBP`), the service parses JPEG frame/scan markers (`SOF`/`SOS`/`EOI`), PNG `IHDR`/`IDAT`/`IEND` CRCs, and WebP `VP8`/`VP8L`/`VP8X` chunk headers up to 5 MB (`5,242,880` bytes) and `MAX_PHOTOS_PER_REPORT` (default `10`), rejecting HTML/script polyglots, spoofed `Content-Type` headers, and unsafe client filenames.
+- **District isolation & bounded tracing:** Cross-district lookups or uploads return `404` rather than `403` so another tenant's data is never disclosed. Incoming `X-Request-Id` headers are sanitised to `1..128` safe ASCII characters (`[A-Za-z0-9._:-]`) or replaced with a server-generated ID, and echoed on every response and Problem payload.
 
 ## Data model
 
@@ -57,7 +59,10 @@ flowchart LR
 | `S3_ACCESS_KEY_ID` | conditional | `None` | Access key when not using IAM instance roles |
 | `S3_SECRET_ACCESS_KEY` | conditional | `None` | Secret key paired with `S3_ACCESS_KEY_ID` |
 | `PHOTO_MAX_BYTES` | no | `5242880` | Maximum allowed upload size in bytes (5 MB) |
-| `LOCATIONS_SERVICE_URL` | no | `None` | Base URL of Feature 18 (`services/locations/`) for HTTP `report_id` verification |
+| `MAX_PHOTOS_PER_REPORT` | no | `10` | Maximum photo attachments allowed per `report_id` |
+| `REPORT_VERIFICATION` | no | `auto` | `auto` (required on `s3`, `off` on `memory` unless URL is set), `required`, or `off` |
+| `LOCATIONS_SERVICE_URL` | conditional | `None` | Base URL of Feature 18 (`services/locations/`) for HTTP `report_id` verification |
+| `LOCATIONS_REPORT_PATH` | no | `/reports/{report_id}` | Path template appended to `LOCATIONS_SERVICE_URL` for report lookup |
 | `LOCATIONS_TIMEOUT_SECONDS` | no | `3.0` | Timeout in seconds for Feature 18 report verification |
 | `AUTH_JWKS_URL` | conditional | `None` | Auth service JWKS endpoint for RS256 verification |
 | `AUTH_PUBLIC_KEY` | conditional | `None` | Static RS256 public key PEM for local development and tests |
@@ -74,10 +79,11 @@ All error responses use RFC 9457 Problem Details (`application/problem+json`) an
 | `unauthorized` | `401` | Missing, expired, or invalid `RS256` bearer token |
 | `forbidden` | `403` | Authenticated user attempts to delete another user's photo without `supervisor`/`admin` role |
 | `not-found` / `report-not-found` | `404` | `photo_id` or `report_id` does not exist or belongs to another `tenant_id` |
+| `photo-limit-exceeded` | `409` | Report already has `MAX_PHOTOS_PER_REPORT` attachments |
 | `payload-too-large` | `413` | File size exceeds `PHOTO_MAX_BYTES` (5 MB) |
-| `unsupported-media-type` | `415` | File magic bytes are not JPEG, PNG, or WebP |
+| `unsupported-media-type` | `415` | File magic bytes or image container/header structure are not valid JPEG, PNG, or WebP |
 | `validation-error` | `422` | Malformed UUID in path or invalid multipart/query parameters |
-| `storage-unavailable` / `report-service-unavailable` | `503` | Object storage, JWKS signing keys, or Feature 18 service cannot be reached |
+| `storage-unavailable` / `report-service-unavailable` / `report-verification-not-configured` | `503` | Object storage, JWKS signing keys, or Feature 18 verification is unconfigured/unreachable |
 | `report-service-timeout` | `504` | Feature 18 HTTP report verification timed out |
 
 ## Run and test locally
