@@ -54,12 +54,51 @@ def _unsupported_media() -> ProblemError:
     )
 
 
+_PNG_CHANNELS: dict[int, int] = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+_MAX_DECOMPRESSED_PNG_BYTES = 32 * 1024 * 1024
+
+
+def _verify_png_idat_stream(
+    idat_bytes: bytes,
+    *,
+    width: int,
+    height: int,
+    depth: int,
+    color: int,
+    interlace: int,
+) -> bool:
+    channels = _PNG_CHANNELS.get(color, 1)
+    row_bytes = 1 + ((width * channels * depth + 7) // 8)
+    expected_raw = height * row_bytes
+    if expected_raw <= 0 or expected_raw > _MAX_DECOMPRESSED_PNG_BYTES:
+        return False
+    cap = expected_raw * 2 if interlace == 1 else expected_raw + 1
+    cap = min(cap, _MAX_DECOMPRESSED_PNG_BYTES)
+    decomp = zlib.decompressobj()
+    try:
+        raw = decomp.decompress(idat_bytes, cap)
+        if decomp.unconsumed_tail:
+            return False
+        raw += decomp.flush()
+    except zlib.error:
+        return False
+    if not decomp.eof or decomp.unused_data != b"" or len(raw) == 0:
+        return False
+    if interlace == 0:
+        if len(raw) != expected_raw:
+            return False
+        if raw[0] not in {0, 1, 2, 3, 4}:
+            return False
+    return True
+
+
 def _is_valid_png(data: bytes) -> bool:
     if len(data) < 33 or not data.startswith(_PNG_SIG):
         return False
     pos = 8
     saw_ihdr = False
-    saw_idat = False
+    ihdr_meta: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
+    idat_parts: list[bytes] = []
     while pos + 8 <= len(data):
         length = struct.unpack(">I", data[pos : pos + 4])[0]
         chunk_type = data[pos + 4 : pos + 8]
@@ -89,11 +128,25 @@ def _is_valid_png(data: bytes) -> bool:
             ):
                 return False
             saw_ihdr = True
+            ihdr_meta = (width, height, depth, color, interlace)
         elif chunk_type == b"IDAT":
             if length > 0:
-                saw_idat = True
+                idat_parts.append(chunk_data)
         elif chunk_type == b"IEND":
-            return length == 0 and saw_ihdr and saw_idat
+            if length != 0 or not saw_ihdr or not idat_parts:
+                return False
+            trailing = data[chunk_end + 4 :]
+            if trailing.strip(b"\x00") != b"":
+                return False
+            w, h, d, c, inter = ihdr_meta
+            return _verify_png_idat_stream(
+                b"".join(idat_parts),
+                width=w,
+                height=h,
+                depth=d,
+                color=c,
+                interlace=inter,
+            )
         pos = chunk_end + 4
     return False
 
@@ -117,7 +170,7 @@ def _is_valid_jpeg(data: bytes) -> bool:
         if marker == 0x00:
             return False
         if marker == 0xD9:
-            return saw_sof and saw_sos
+            return saw_sof and saw_sos and data[i:].strip(b"\x00") == b""
         if marker == 0x01 or 0xD0 <= marker <= 0xD8:
             continue
         if i + 2 > n:

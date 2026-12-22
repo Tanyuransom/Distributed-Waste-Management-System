@@ -1,5 +1,6 @@
 """Unit, security, S3 adapter, Feature 18 verifier and OpenAPI contract tests for `photo-svc`."""
 
+import json
 import struct
 import time
 import zlib
@@ -29,6 +30,7 @@ from app.storage import (
     PhotoRepository,
     ReportVerifier,
     S3ObjectStore,
+    VerifiedReport,
     get_object_store,
     get_photo_repo,
     get_report_verifier,
@@ -235,7 +237,27 @@ def test_security_rejects_spoofed_mime_oversize_invalid_report_and_sanitises_fil
     for poly_name, poly_bytes, poly_mime in [
         ("x.jpg", b"\xff\xd8\xff\xe0" + b"<html><script>alert(1)</script></html>", "image/jpeg"),
         ("c.jpg", b"\xff\xd8\xff\xfe\x00\x12<html>bad</html>\xff\xd9", "image/jpeg"),
+        ("t.jpg", TINY_JPEG + b"<script>alert(1)</script>", "image/jpeg"),
         ("x.png", b"\x89PNG\r\n\x1a\n<html><script>alert(1)</script></html>", "image/png"),
+        ("trail.png", TINY_PNG + b"<script>alert(1)</script>", "image/png"),
+        (
+            "bad_idat.png",
+            b"\x89PNG\r\n\x1a\n"
+            + struct.pack(">I", 13)
+            + b"IHDR"
+            + struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+            + struct.pack(
+                ">I",
+                zlib.crc32(b"IHDR" + struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)) & 0xFFFFFFFF,
+            )
+            + struct.pack(">I", 25)
+            + b"IDAT<script>alert(1)</script>"
+            + struct.pack(">I", zlib.crc32(b"IDAT<script>alert(1)</script>") & 0xFFFFFFFF)
+            + struct.pack(">I", 0)
+            + b"IEND"
+            + struct.pack(">I", zlib.crc32(b"IEND") & 0xFFFFFFFF),
+            "image/png",
+        ),
         ("x.webp", b"RIFF\x24\x00\x00\x00WEBP<html><script>alert(1)</script>", "image/webp"),
     ]:
         poly = client.post(
@@ -507,3 +529,130 @@ def test_fail_closed_verifier_request_id_bounds_opaque_401_and_photo_cap(
     )
     assert capped.status_code == 409
     assert capped.json()["type"].endswith("/photo-limit-exceeded")
+
+
+def test_admin_and_district_citizen_uploads_interoperate_in_both_orders_and_closed_reports_reject(
+    rsa_keys: tuple[bytes, str],
+) -> None:
+    priv_pem, pub_pem = rsa_keys
+    store = InMemoryObjectStore()
+    repo = PhotoRepository()
+    settings = Settings(storage_backend="memory", auth_public_key=pub_pem, photo_max_bytes=2048)
+    tok_verifier = TokenVerifier(
+        issuer=settings.jwt_issuer,
+        audience=settings.jwt_audience,
+        leeway_seconds=settings.jwt_leeway_seconds,
+        public_key_pem=pub_pem,
+    )
+
+    report_states: dict[UUID, VerifiedReport] = {}
+
+    class StubFeature18Verifier:
+        def verify_report(
+            self,
+            report_id: UUID,
+            *,
+            authorization: str | None = None,
+            request_id: str | None = None,
+        ) -> VerifiedReport:
+            return report_states[report_id]
+
+    app = create_app()
+    app.dependency_overrides[get_object_store] = lambda: store
+    app.dependency_overrides[get_photo_repo] = lambda: repo
+    app.dependency_overrides[get_report_verifier] = lambda: StubFeature18Verifier()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_verifier] = lambda: tok_verifier
+    client = TestClient(app)
+
+    tok_admin = _make_token(priv_pem, sub="hq-admin", role="admin", tenant_id="hq")
+    tok_citizen = _make_token(priv_pem, sub="cit-y1", role="citizen", tenant_id="yaounde-1")
+    tok_other = _make_token(priv_pem, sub="cit-d2", role="citizen", tenant_id="douala-2")
+
+    # Order 1: Admin ("hq") uploads first -> report stays owned by "yaounde-1"
+    r1 = uuid4()
+    report_states[r1] = VerifiedReport(tenant_id="yaounde-1", status="open")
+    p1_admin = client.post(
+        f"/v1/api/locations/{r1}/photos",
+        headers={"Authorization": f"Bearer {tok_admin}"},
+        files={"file": ("a.png", TINY_PNG, "image/png")},
+    )
+    assert p1_admin.status_code == 201
+    rec1 = repo.get(UUID(p1_admin.json()["photo_id"]))
+    assert rec1 is not None and rec1.tenant_id == "yaounde-1"
+    assert rec1.object_key.startswith("tenants/yaounde-1/photos/")
+
+    # Citizen of "yaounde-1" can list and upload a 2nd photo (zero-padded boundary still valid)
+    c_list = client.get(
+        f"/v1/api/locations/{r1}/photos",
+        headers={"Authorization": f"Bearer {tok_citizen}"},
+    )
+    assert c_list.status_code == 200 and c_list.json()["total"] == 1
+
+    p2_cit = client.post(
+        f"/v1/api/locations/{r1}/photos",
+        headers={"Authorization": f"Bearer {tok_citizen}"},
+        files={"file": ("b.png", TINY_PNG + (b"\x00" * 64), "image/png")},
+    )
+    assert p2_cit.status_code == 201
+
+    # Citizen of another district ("douala-2") still gets 404
+    assert (
+        client.get(
+            f"/v1/api/locations/{r1}/photos",
+            headers={"Authorization": f"Bearer {tok_other}"},
+        ).status_code
+        == 404
+    )
+
+    # Order 2: Citizen ("yaounde-1") uploads first -> Admin ("hq") can upload second and list all
+    r2 = uuid4()
+    report_states[r2] = VerifiedReport(tenant_id="yaounde-1", status="open")
+    first_cit = client.post(
+        f"/v1/api/locations/{r2}/photos",
+        headers={"Authorization": f"Bearer {tok_citizen}"},
+        files={"file": ("c1.png", TINY_PNG, "image/png")},
+    )
+    assert first_cit.status_code == 201
+
+    second_admin = client.post(
+        f"/v1/api/locations/{r2}/photos",
+        headers={"Authorization": f"Bearer {tok_admin}"},
+        files={"file": ("c2.png", TINY_PNG, "image/png")},
+    )
+    assert second_admin.status_code == 201
+    both = client.get(
+        f"/v1/api/locations/{r2}/photos",
+        headers={"Authorization": f"Bearer {tok_admin}"},
+    )
+    assert both.status_code == 200 and both.json()["total"] == 2
+
+    # Closed report ("collected" / "invalid") rejects new uploads with 409; listing stays 200
+    for closed_state in ("collected", "invalid"):
+        report_states[r2] = VerifiedReport(tenant_id="yaounde-1", status=closed_state)
+        rejected = client.post(
+            f"/v1/api/locations/{r2}/photos",
+            headers={"Authorization": f"Bearer {tok_citizen}"},
+            files={"file": ("late.png", TINY_PNG, "image/png")},
+        )
+        assert rejected.status_code == 409
+        assert rejected.json()["type"].endswith("/report-closed")
+        still_listed = client.get(
+            f"/v1/api/locations/{r2}/photos",
+            headers={"Authorization": f"Bearer {tok_citizen}"},
+        )
+        assert still_listed.status_code == 200 and still_listed.json()["total"] == 2
+
+    # HttpReportVerifier parses tenant_id and status JSON returned by Feature 18
+    http_verifier = HttpReportVerifier("http://locations.local:8001")
+    fake_resp = MagicMock()
+    fake_resp.status = 200
+    fake_resp.read.return_value = json.dumps(
+        {"id": str(r1), "tenant_id": "yaounde-1", "status": "open"}
+    ).encode("utf-8")
+    fake_cm = MagicMock()
+    fake_cm.__enter__.return_value = fake_resp
+    fake_cm.__exit__.return_value = False
+    with patch("app.storage.urlopen", return_value=fake_cm):
+        parsed = http_verifier.verify_report(r1, authorization="Bearer tok")
+    assert parsed == VerifiedReport(tenant_id="yaounde-1", status="open")

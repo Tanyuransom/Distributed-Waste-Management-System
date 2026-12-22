@@ -47,12 +47,24 @@ class PhotoListOut(BaseModel):
     total: int
 
 
+_CLOSED_REPORT_STATUSES = frozenset({"collected", "invalid"})
+
+
 def _photo_not_found() -> ProblemError:
     return ProblemError(
         404,
         "not-found",
         "Photo not found",
         "No photo with this identifier exists in your district.",
+    )
+
+
+def _report_not_found() -> ProblemError:
+    return ProblemError(
+        404,
+        "report-not-found",
+        "Report not found",
+        "No waste report with this identifier exists in your district.",
     )
 
 
@@ -106,24 +118,44 @@ def create_app() -> FastAPI:
     ) -> PhotoOut:
         tenant_scope = None if user.is_admin else user.tenant_id
         repo.ensure_report_access(report_id, tenant_id=tenant_scope)
-        await run_in_threadpool(
+        verified = await run_in_threadpool(
             verifier.verify_report,
             report_id,
             authorization=authorization,
             request_id=getattr(request.state, "request_id", None),
+        )
+        if verified is not None:
+            if (
+                not user.is_admin
+                and verified.tenant_id is not None
+                and verified.tenant_id != user.tenant_id
+            ):
+                raise _report_not_found()
+            if verified.status is not None and verified.status.lower() in _CLOSED_REPORT_STATUSES:
+                raise ProblemError(
+                    409,
+                    "report-closed",
+                    "Report is closed",
+                    f"Cannot attach photos to a report with status '{verified.status}'.",
+                )
+
+        report_tenant = (
+            (verified.tenant_id if verified is not None else None)
+            or repo.get_report_tenant(report_id)
+            or user.tenant_id
         )
 
         data = await file.read(settings.photo_max_bytes + 1)
         mime_type, ext = detect_image_type(data, max_bytes=settings.photo_max_bytes)
 
         photo_id = uuid4()
-        object_key = build_object_key(user.tenant_id, photo_id, ext)
+        object_key = build_object_key(report_tenant, photo_id, ext)
         await run_in_threadpool(store.put, object_key, data, mime_type)
 
         record = PhotoRecord(
             photo_id=photo_id,
             report_id=report_id,
-            tenant_id=user.tenant_id,
+            tenant_id=report_tenant,
             uploaded_by=user.sub,
             mime_type=mime_type,
             file_size=len(data),
@@ -156,11 +188,18 @@ def create_app() -> FastAPI:
     ) -> PhotoListOut:
         tenant_scope = None if user.is_admin else user.tenant_id
         repo.ensure_report_access(report_id, tenant_id=tenant_scope)
-        verifier.verify_report(
+        verified = verifier.verify_report(
             report_id,
             authorization=authorization,
             request_id=getattr(request.state, "request_id", None),
         )
+        if (
+            verified is not None
+            and not user.is_admin
+            and verified.tenant_id is not None
+            and verified.tenant_id != user.tenant_id
+        ):
+            raise _report_not_found()
         records, total = repo.list_for_report(
             report_id=report_id,
             tenant_id=tenant_scope,

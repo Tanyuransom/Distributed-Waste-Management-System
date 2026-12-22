@@ -21,8 +21,10 @@ info:
       verified by binary magic-byte signatures and image header/container structure rather than client headers.
     - Outside isolated memory tests (`STORAGE_BACKEND=s3`), report verification fails closed (`503`) unless
       `LOCATIONS_SERVICE_URL` is configured (or `REPORT_VERIFICATION=off` is explicitly set for isolated runs).
-    - Object keys are server-generated as `tenants/{tenant_id}/photos/{photo_id}.{ext}`; client filenames
-      are never trusted and internal S3 object keys or credentials are never exposed in client responses.
+    - Object keys are server-generated as `tenants/{tenant_id}/photos/{photo_id}.{ext}` using the
+      report's authoritative `tenant_id` (so `admin` uploads never re-bind a district's report);
+      client filenames are never trusted and internal S3 object keys or credentials are never
+      exposed in client responses.
     - Errors use **Problem Details** (RFC 9457), media type `application/problem+json`, and echo
       `X-Request-Id` for correlation tracing.
 
@@ -130,7 +132,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "409":
-          description: Report has reached the maximum number of photo attachments.
+          description: Report has reached the maximum number of photo attachments or is already closed (`collected` / `invalid`).
           content:
             application/problem+json:
               schema:

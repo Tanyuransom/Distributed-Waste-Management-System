@@ -1,5 +1,6 @@
 """S3-compatible object storage adapter, report verifier, and photo metadata repository."""
 
+import json
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -45,6 +46,14 @@ class ObjectStore(Protocol):
     def ping(self) -> bool: ...
 
 
+@dataclass(frozen=True)
+class VerifiedReport:
+    """Authoritative report metadata returned by Feature 18 during verification."""
+
+    tenant_id: str | None = None
+    status: str | None = None
+
+
 class ReportVerifier(Protocol):
     def verify_report(
         self,
@@ -52,7 +61,7 @@ class ReportVerifier(Protocol):
         *,
         authorization: str | None = None,
         request_id: str | None = None,
-    ) -> None: ...
+    ) -> VerifiedReport | None: ...
 
 
 class NoopReportVerifier:
@@ -64,7 +73,7 @@ class NoopReportVerifier:
         *,
         authorization: str | None = None,
         request_id: str | None = None,
-    ) -> None:
+    ) -> VerifiedReport | None:
         return None
 
 
@@ -78,7 +87,7 @@ class FailClosedReportVerifier:
         *,
         authorization: str | None = None,
         request_id: str | None = None,
-    ) -> None:
+    ) -> VerifiedReport | None:
         raise ProblemError(
             503,
             "report-verification-not-configured",
@@ -107,7 +116,7 @@ class HttpReportVerifier:
         *,
         authorization: str | None = None,
         request_id: str | None = None,
-    ) -> None:
+    ) -> VerifiedReport:
         path = self._report_path.format(report_id=report_id)
         url = f"{self._base_url}{path}"
         headers: dict[str, str] = {"Accept": "application/json"}
@@ -120,6 +129,7 @@ class HttpReportVerifier:
             with urlopen(req, timeout=self._timeout) as resp:
                 if resp.status >= 400:
                     raise _report_not_found()
+                raw_body = resp.read(65536)
         except HTTPError as exc:
             if exc.code in {403, 404}:
                 raise _report_not_found() from exc
@@ -158,6 +168,23 @@ class HttpReportVerifier:
                 "Waste Report API unavailable",
                 "Could not reach Feature 18 to verify report reference.",
             ) from exc
+        return _parse_verified_report(raw_body)
+
+
+def _parse_verified_report(raw_body: bytes) -> VerifiedReport:
+    if not raw_body:
+        return VerifiedReport()
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return VerifiedReport()
+    if not isinstance(payload, dict):
+        return VerifiedReport()
+    raw_tenant = payload.get("tenant_id")
+    raw_status = payload.get("status")
+    tenant_id = raw_tenant.strip() if isinstance(raw_tenant, str) and raw_tenant.strip() else None
+    status_val = raw_status.strip() if isinstance(raw_status, str) and raw_status.strip() else None
+    return VerifiedReport(tenant_id=tenant_id, status=status_val)
 
 
 def _report_not_found() -> ProblemError:
@@ -262,6 +289,10 @@ class PhotoRepository:
         self._records: dict[UUID, PhotoRecord] = {}
         self._report_tenants: dict[UUID, str] = {}
         self._lock = Lock()
+
+    def get_report_tenant(self, report_id: UUID) -> str | None:
+        with self._lock:
+            return self._report_tenants.get(report_id)
 
     def ensure_report_access(self, report_id: UUID, *, tenant_id: str | None) -> None:
         if tenant_id is None:

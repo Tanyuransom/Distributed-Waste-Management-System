@@ -36,9 +36,9 @@ flowchart LR
 
 ### Contract notes
 
-- **Report-linked operations (fail-closed in production):** Every upload and list call binds attachments to `{report_id}` (`UUID`). Cross-service database access is never used; report checks go through `ReportVerifier` over HTTP when `LOCATIONS_SERVICE_URL` is configured. When `STORAGE_BACKEND=s3` (the production default) and `LOCATIONS_SERVICE_URL` is unset, `photo-svc` fails closed with `503 report-verification-not-configured` unless `REPORT_VERIFICATION=off` is explicitly set for isolated testing.
+- **Report-linked operations & district ownership (fail-closed in production):** Every upload and list call binds attachments to `{report_id}` (`UUID`). Cross-service database access is never used; report checks go through `ReportVerifier` over HTTP when `LOCATIONS_SERVICE_URL` is configured. Photos are stored under the **report's authoritative `tenant_id`** returned by Feature 18 (so an `admin` uploading from another tenant never locks out citizens of the report's own district, and vice versa), while reports already marked `collected` or `invalid` reject new uploads with `409 report-closed`. When `STORAGE_BACKEND=s3` (the production default) and `LOCATIONS_SERVICE_URL` is unset, `photo-svc` fails closed with `503 report-verification-not-configured` unless `REPORT_VERIFICATION=off` is explicitly set for isolated testing.
 - **Response privacy:** Public responses return `{ photo_id, report_id, mime_type, file_size, uploaded_at }` (and `{ items, total }` on list) without exposing internal S3 `object_key`s or storage credentials.
-- **Binary signature & image structure validation:** Beyond checking magic bytes (`\xff\xd8\xff`, `\x89PNG\r\n\x1a\n`, `RIFF....WEBP`), the service parses JPEG frame/scan markers (`SOF`/`SOS`/`EOI`), PNG `IHDR`/`IDAT`/`IEND` CRCs, and WebP `VP8`/`VP8L`/`VP8X` chunk headers up to 5 MB (`5,242,880` bytes) and `MAX_PHOTOS_PER_REPORT` (default `10`), rejecting HTML/script polyglots, spoofed `Content-Type` headers, and unsafe client filenames.
+- **Binary signature & container structure validation:** Beyond checking magic bytes (`\xff\xd8\xff`, `\x89PNG\r\n\x1a\n`, `RIFF....WEBP`), the service parses JPEG frame/scan markers (`SOF`/`SOS`/`EOI` with no non-zero trailing payload), PNG `IHDR`/`IDAT`/`IEND` CRCs plus zlib scanline stream decompression (and no non-zero trailing bytes after `IEND`), and WebP `VP8`/`VP8L`/`VP8X` chunk headers up to 5 MB (`5,242,880` bytes) and `MAX_PHOTOS_PER_REPORT` (default `10`), rejecting malformed containers, spoofed `Content-Type` headers, HTML-in-header or trailing-script polyglots, and unsafe client filenames.
 - **District isolation & bounded tracing:** Cross-district lookups or uploads return `404` rather than `403` so another tenant's data is never disclosed. Incoming `X-Request-Id` headers are sanitised to `1..128` safe ASCII characters (`[A-Za-z0-9._:-]`) or replaced with a server-generated ID, and echoed on every response and Problem payload.
 
 ## Data model
@@ -79,7 +79,7 @@ All error responses use RFC 9457 Problem Details (`application/problem+json`) an
 | `unauthorized` | `401` | Missing, expired, or invalid `RS256` bearer token |
 | `forbidden` | `403` | Authenticated user attempts to delete another user's photo without `supervisor`/`admin` role |
 | `not-found` / `report-not-found` | `404` | `photo_id` or `report_id` does not exist or belongs to another `tenant_id` |
-| `photo-limit-exceeded` | `409` | Report already has `MAX_PHOTOS_PER_REPORT` attachments |
+| `photo-limit-exceeded` / `report-closed` | `409` | Report already has `MAX_PHOTOS_PER_REPORT` attachments or its status is `collected` / `invalid` |
 | `payload-too-large` | `413` | File size exceeds `PHOTO_MAX_BYTES` (5 MB) |
 | `unsupported-media-type` | `415` | File magic bytes or image container/header structure are not valid JPEG, PNG, or WebP |
 | `validation-error` | `422` | Malformed UUID in path or invalid multipart/query parameters |
@@ -107,6 +107,13 @@ STORAGE_BACKEND=memory AUTH_PUBLIC_KEY="<YOUR_TEST_RS256_PUBLIC_KEY_PEM>" \
 
 4. **Verify:** Open `http://127.0.0.1:8005/healthz` and confirm `{"status":"ok","storage":"ok"}`.
 5. **Troubleshoot:** If requests return `503 auth-not-configured`, set either `AUTH_JWKS_URL` or `AUTH_PUBLIC_KEY`.
+
+## Known limitations (1st IMP vs. 2nd IMP scope)
+
+Per the agreed Feature 19 1st / 2nd Implementer split (Discussions `#260` / `#292`), this 1st-IMP module intentionally scopes to the core HTTP contract, S3 adapter, container validation, and Feature 18 report verification:
+
+- **EXIF / GPS metadata stripping (2nd IMP `#292`):** Uploaded image bytes are stored unchanged after binary container verification, so embedded EXIF / GPS chunks (e.g., JPEG APP1 or PNG `eXIf`) remain until 2nd IMP adds full pixel decoding/re-encoding and thumbnail generation.
+- **In-memory metadata index (2nd IMP `#292`):** `PhotoRepository` holds attachment metadata in process memory in this first version; restarting the process clears the in-memory index while raw objects remain in S3/MinIO until 2nd IMP wires PostgreSQL metadata persistence and Docker Compose integration.
 
 ## Related
 
